@@ -116,11 +116,17 @@ that turn — the crew's tools see that directory as the turn's working
 directory, the same as a crew's own `cwd` field would seed it (see
 `isaac.agent#crews`), except it's chosen per-turn from whichever member the
 pool hands out rather than fixed on the crew. When every member is
-currently leased or operator-locked, the turn is **held**, not refused — it
+currently leased, reserved, or operator-locked, a new turn is **held** — it
 waits on the turn queue and is admitted the moment a member frees (see
 `isaac.agent#turns-and-the-tool-loop` for the generic hold/queue mechanics
-this reuses). Releasing happens on every turn outcome — success, error, or
-cancellation all release the member back to the pool.
+this reuses). A new turn never takes a reserved member, even on the same
+session. The interrupted turn resumes only in its original directory. If
+that member is leased or operator-locked, recovery waits; if it was removed
+from the pool or the recovery claim is invalid, the turn is refused rather
+than sent to a different directory. Completion, cancellation, or dropping
+the queued recovery with `isaac turns drop <id>` makes the member available
+again without an operator unlock. These operations do not delete any files
+in the working directory.
 
 **How to change it.** There's no config path for "which member a specific
 turn gets" — membership order (config order) and current lease state
@@ -140,7 +146,7 @@ if every member was busy at submission time.
 ### Troubleshooting
 
 - **A turn against a worksite pool never starts.** Check `isaac worksites
-  list` — if every member reads `leased` or `locked`, that turn is
+  list` — if every member reads `leased`, `reserved`, or `locked`, that turn is
   correctly waiting, not stuck; it should start the moment a member frees.
   If a member reads `free` and the turn still isn't running, check `isaac
   turns list` for a different hold reason (another pool named on the same
@@ -157,14 +163,18 @@ if every member was busy at submission time.
 ## Operator locks and turn leases
 
 **What it is.** Every worksite member has one durable lock file under
-`<root>/worksites/<url-encoded-member-path>.lock`, holding whichever of two
-kinds currently holds that member:
+`<root>/worksites/<url-encoded-member-path>.lock`, holding the member’s lease, reservation, or operator lock:
 
 - A **turn lease** (`:kind :turn`) — held automatically for the life of one
   turn, stamped with the session key, a random token, and an owner id
   (process id plus an in-process identity, so an embedded and a subprocess
   claim in the same pid are never mistaken for each other). Released
-  automatically when that turn ends.
+  automatically when that lease ends. Each acquisition gets a new token;
+  cleanup for an older lease cannot release a newer one.
+- A **recovery reservation** (`:kind :reserved`, or a dead owner's lease
+  with the same recovery claim) — keeps the directory for the interrupted
+  turn while Agent has a matching durable marker or pending recovery. The
+  claim stays the same across retries and additional interruptions.
 - An **operator lock** (`:kind :operator`) — taken and released only by an
   explicit `isaac worksites lock`/`unlock` call. It excludes every turn from
   that member until unlocked; nothing auto-releases it, including a dead
@@ -173,11 +183,10 @@ kinds currently holds that member:
 Acquisition is exclusive across processes (a real file lock backs the
 claim, not just an in-memory check), which matters because a worksite CLI
 invocation and a running server are typically separate processes. A turn
-lease whose owning process is no longer alive is **stale**, and the next
-acquire attempt against that member silently steals it (logged
-`:worksite/stale-lock-stolen`) rather than leaving the member wedged
-forever; an operator lock is never treated as stale and is never stolen —
-only an explicit `unlock` removes it.
+lease whose owning process died without leaving a matching recovery claim
+is **stale** and can be reclaimed on the next acquire. There is no lease
+expiry timer. An operator lock is never treated as stale and is never
+stolen — only an explicit `unlock` removes it.
 
 **How to change it.** Locking and unlocking are **CLI-only** — there is no
 config path for "lock this directory," since a lock is live, per-process
@@ -193,7 +202,7 @@ can belong to only one worksite pool, but is addressed by path since that's
 what's actually locked.
 
 **How to verify.** `isaac worksites list` (see below) shows each member as
-`free`, `leased (<session>)`, or `locked (operator)`. `isaac logs server`
+`free`, `leased (<session>)`, `reserved (<session>)`, or `locked (operator)`. `isaac logs server`
 shows `:worksite/stale-lock-stolen` (with the pid and session of the
 lease that was stolen) whenever a dead process's lease gets reclaimed.
 
@@ -201,20 +210,17 @@ lease that was stolen) whenever a dead process's lease gets reclaimed.
 
 - **`isaac worksites lock <path>` fails with "already locked".** Something
   already holds that member — `isaac worksites list` shows whether it's a
-  live lease (`leased (<session>)`, wait for that turn to finish) or another
-  operator lock (`locked (operator)`, `unlock` it first if that's what you
+  live lease (`leased (<session>)`), a recovery reservation (`reserved
+  (<session>)`), or another operator lock (`locked (operator)`, `unlock` it first if that's what you
   intend).
 - **`isaac worksites lock`/`unlock` fails with "not a worksite member".**
   The path given doesn't appear in any configured worksite's `members` —
   check for a typo, or that the path matches exactly what's configured
   (this check is exact-string, like the members list itself).
 - **A member stays `leased` long after its turn should have ended.** If the
-  owning process actually died without releasing (killed mid-turn, host
-  crash), the lease is stale but only clears on the **next acquire
-  attempt** against that member — it doesn't self-clear on a timer. Submit
-  another turn against that pool (or `isaac worksites lock` the exact
-  member) to trigger the steal, or wait for the next real turn to try that
-  member.
+  owning process died, the member should list as `reserved` while its turn
+  is recoverable, or `free` if no claim remains. An active lease isn't taken
+  from a live process just because it has been held a long time.
 - **`isaac worksites unlock <path>` fails with "not locked".** There's no
   operator lock on that member to release — it may be free, or held by a
   turn lease instead (which only that turn releases, or a future acquire

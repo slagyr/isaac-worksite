@@ -21,7 +21,6 @@ Feature: Recover the worksite of an interrupted turn
       | harbor | keeper |
       | jetty  | keeper |
 
-  @wip
   Scenario: the resumed turn reads its own file even when the first member is free
     Given the file "/ships/cordelia/galley/log.txt" exists with:
       """
@@ -51,7 +50,6 @@ Feature: Recover the worksite of an interrupted turn
       | pattern                                |
       | decks\s+/ships/cordelia/galley\s+free  |
 
-  @wip
   Scenario: another turn uses the next free member during a suspension
     Given the following model responses are queued:
       | type | content | model | wait |
@@ -72,7 +70,6 @@ Feature: Recover the worksite of an interrupted turn
       | decks\s+/ships/cordelia/chart-room\s+reserved \(harbor\)    |
       | decks\s+/ships/cordelia/galley\s+free                       |
 
-  @wip
   Scenario: dropping a recovery held on another pool releases its worksite
     Given a scripted resource pool "crane" admits 1 turn at a time
     And the following model responses are queued:

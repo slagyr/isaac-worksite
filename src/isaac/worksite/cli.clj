@@ -23,17 +23,18 @@
       (catch Exception _
         (or (loader/snapshot "worksite cli") {})))))
 
-(defn- state-label [record]
-  (case (lock/lock-state record)
+(defn- state-label [{:keys [state session]}]
+  (case state
     :free     "free"
     :operator "locked (operator)"
-    :turn     (str "leased (" (:session record) ")")
+    :turn     (str "leased (" session ")")
+    :reserved (str "reserved (" session ")")
     "locked"))
 
 (defn- list-rows [root cfg]
   (for [name (registry/names cfg)
         member (:members (registry/lookup cfg name))]
-    {:name name :member member :state (state-label (lock/read-lock root member))}))
+    {:name name :member member :state (state-label (lock/member-status root member))}))
 
 (defn- format-list [rows]
   (str/join "\n" (map (fn [{:keys [name member state]}]

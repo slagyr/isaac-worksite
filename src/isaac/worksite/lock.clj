@@ -1,13 +1,15 @@
 (ns isaac.worksite.lock
-  "Durable operator/turn locks for named worksites.
+  "Durable leases, reservations and operator locks for named worksites.
    Files live under <root>/worksites/<encoded-member>.lock as EDN maps."
   (:require
     [clojure.edn :as edn]
     [isaac.foundation.cli.host :as host]
     [isaac.foundation.fs :as fs]
-    [isaac.foundation.logger :as log])
-  (:import (java.nio.channels FileChannel)
-           (java.nio.file OpenOption StandardOpenOption)))
+    [isaac.foundation.logger :as log]
+    [isaac.worksite.recovery :as recovery])
+  (:import (java.io File)
+           (java.nio.channels FileChannel)
+           (java.nio.file CopyOption Files OpenOption StandardCopyOption StandardOpenOption)))
 
 (defn- filesystem []
   (or (fs/instance)
@@ -65,6 +67,21 @@
     (fs/spit fs* path (pr-str record))
     record))
 
+(defn- replace-claim!
+  "Never truncate a published claim in place. If the process dies mid-write,
+   the previous record must still locate the Agent marker or recovery record."
+  [root name record]
+  (let [fs*  (filesystem)
+        path (lock-path root name)]
+    (if (instance? isaac.foundation.fs.RealFs fs*)
+      (let [tmp (str path ".tmp")]
+        (try
+          (fs/spit fs* tmp (pr-str record))
+          (Files/move (.toPath (File. tmp)) (.toPath (File. path))
+                      (into-array CopyOption [StandardCopyOption/ATOMIC_MOVE StandardCopyOption/REPLACE_EXISTING]))
+          (finally (fs/delete fs* tmp))))
+      (fs/spit fs* path (pr-str record)))))
+
 (defn- delete-lock! [root name]
   (let [fs*  (filesystem)
         path (lock-path root name)]
@@ -91,6 +108,7 @@
     (operator-lock? record) :operator
     (stale-turn-lock? record) :free
     (turn-lock? record) :turn
+    (= :reserved (:kind record)) :reserved
     :else :locked))
 
 (defonce ^:private guards* (atom {}))
@@ -119,45 +137,88 @@
     (catch Exception cleanup
       (log/warn :worksite/cleanup-failed :worksite name :error (.getMessage cleanup)))))
 
-(defn- with-guard [root name busy f]
-  (let [path (lock-path root name)
-        mutex (guard path)]
-    (if-not (.tryLock mutex)
-      busy
-      (try
-        (if (instance? isaac.foundation.fs.RealFs (filesystem))
-          (let [file (java.io.File. (str path ".guard"))]
-            (.mkdirs (.getParentFile file))
-            (with-open [channel (FileChannel/open (.toPath file)
+(defn- with-file-guard [root name path busy wait? f]
+  (let [file (File. (str path ".guard"))]
+    (.mkdirs (.getParentFile file))
+    (try
+      (with-open [channel (FileChannel/open (.toPath file)
                            (into-array OpenOption [StandardOpenOption/CREATE StandardOpenOption/WRITE]))]
-              (try
-                (if-let [lock (try (.tryLock channel) (catch Exception _ nil))]
-                  (let [before (lock-content root name)
-                        result (try (f)
-                                    (catch Exception e
-                                      (undo-written-lock! root name before)
-                                      (log/warn :worksite/guard-failed :worksite name :error (.getMessage e))
-                                      busy))]
-                    (try (.release lock)
-                         (catch Exception e
-                           (log/warn :worksite/guard-failed :worksite name :error (.getMessage e))))
-                    result)
-                  busy)
-                (catch Exception e
-                  (log/warn :worksite/guard-failed :worksite name :error (.getMessage e))
-                  busy))))
-          (f))
-        (finally (.unlock mutex))))))
+        ;; Closing the channel also releases its file lock.
+        (if (if wait? (.lock channel) (.tryLock channel))
+          (let [before (lock-content root name)]
+            (try (f)
+                 (catch Exception e
+                   (undo-written-lock! root name before)
+                   (throw e))))
+          busy))
+      (catch Exception e
+        (log/warn :worksite/guard-failed :worksite name :error (.getMessage e))
+        busy))))
+
+(defn- with-guard
+  ([root name busy f] (with-guard root name busy false f))
+  ([root name busy wait? f]
+   (let [path  (lock-path root name)
+         mutex (guard path)]
+     (if (if wait? (do (.lock mutex) true) (.tryLock mutex))
+       (try
+         (if (instance? isaac.foundation.fs.RealFs (filesystem))
+           (with-file-guard root name path busy wait? f)
+           (f))
+         (finally (.unlock mutex)))
+       busy))))
+
+(defn- member-lock-state [root record queue-locked?]
+  (let [state (lock-state record)]
+    (if (and (:resume-key record) (#{:free :reserved} state))
+      (cond
+        (recovery/marked? root record) :reserved
+        (not queue-locked?) ::check-queue
+        (recovery/queued? record) :reserved
+        :else :free)
+      state)))
+
+(defn- with-member [root name busy f]
+  (let [attempt (fn [queue-locked?]
+                  (with-guard root name busy
+                    #(let [record (read-lock root name)
+                           state  (member-lock-state root record queue-locked?)]
+                       (if (= ::check-queue state) state (f record state)))))
+        result  (attempt false)]
+    (if (= ::check-queue result)
+      ;; Agent enqueues before clearing the marker. Recheck both under the
+      ;; member guard, always taking the queue lock first to avoid inversion
+      ;; when Agent already holds it. The common free/live paths never scan.
+      (recovery/with-queue-lock root #(attempt true))
+      result)))
+
+(defn member-status [root name]
+  (with-member root name {:state :locked}
+    (fn [record state]
+      (when (and (= :free state) (:resume-key record))
+        (delete-lock! root name))
+      {:state state :session (when (not= :free state) (:session record))})))
+
+(defn- replace-lock! [root name existing record]
+  (if (:resume-key existing)
+    (replace-claim! root name record)
+    (write-lock! root name record)))
+
+(defn- log-reclaim! [name existing]
+  (when (stale-turn-lock? existing)
+    (log/info :worksite/stale-lock-stolen :worksite name :pid (:pid existing) :session (:session existing))))
 
 (defn acquire-operator!
-  "Atomically claim one member for an operator."
+  "Atomically claim one free member for an operator."
   [root name]
-  (with-guard root name {:error :already-locked}
-    #(if-let [existing (read-lock root name)]
-       {:error :already-locked :lock existing}
-       (do (write-lock! root name (merge {:kind :operator :holder "operator"
-                                           :at (str (java.time.Instant/now))} (stamp)))
-           {:ok true}))))
+  (with-member root name {:error :already-locked}
+    (fn [existing state]
+       (if (= :free state)
+         (do (log-reclaim! name existing)
+             (replace-lock! root name existing (merge {:kind :operator :holder "operator"
+                                                      :at (str (java.time.Instant/now))} (stamp)))
+             {:ok true})
+         {:error :already-locked :lock existing}))))
 
 (defn release-operator! [root name]
   (with-guard root name {:error :not-locked}
@@ -166,27 +227,46 @@
        {:error :not-locked})))
 
 (defn steal-stale-turn! [root name]
-  (with-guard root name false
-    #(let [existing (read-lock root name)]
-       (when (stale-turn-lock? existing)
-         (log/info :worksite/stale-lock-stolen :worksite name :pid (:pid existing) :session (:session existing))
+  (with-member root name false
+    (fn [existing state]
+       (when (and (stale-turn-lock? existing) (= :free state))
+         (log-reclaim! name existing)
          (delete-lock! root name)
          true))))
 
-(defn acquire-turn! [root name {:keys [session-key]}]
-  (with-guard root name {:error :already-locked}
-    #(let [existing (read-lock root name)]
-       (if (and existing (not (stale-turn-lock? existing)))
-         {:error :already-locked :lock existing}
-         (let [token (str (java.util.UUID/randomUUID))]
-           (when existing
-             (log/info :worksite/stale-lock-stolen :worksite name :pid (:pid existing) :session (:session existing)))
-           (write-lock! root name (merge {:kind :turn :holder session-key :session session-key
-                                          :token token :at (str (java.time.Instant/now))} (stamp)))
-           {:ok true :token token})))))
+(defn- lease! [root name existing session resume-key recovering?]
+  (let [token (str (random-uuid))]
+    (log-reclaim! name existing)
+    (replace-lock! root name existing (merge {:kind :turn :holder session :session session
+                                             :resume-key resume-key :recovering? recovering? :token token
+                                             :at (str (java.time.Instant/now))} (stamp)))
+    {:ok true :token token :resume-key resume-key}))
+
+(defn acquire-turn! [root name {:keys [session-key resume-key resumable?]}]
+  (with-member root name {:error :already-locked}
+    (fn [existing state]
+       (case state
+         :free (if resume-key
+                 {:error :claim-ended}
+                 (lease! root name existing session-key (when resumable? (recovery/new-key name)) false))
+         :reserved (cond
+                     (nil? resume-key) {:error :already-locked :lock existing}
+                     (and (= resume-key (:resume-key existing)) (= session-key (:session existing)))
+                     (lease! root name existing session-key resume-key true)
+                     :else {:error :claim-ended})
+         {:error :already-locked :lock existing}))))
 
 (defn release-turn! [root name token]
-  (with-guard root name nil
+  ;; Unlike admission, release must not skip a busy guard. Agent releases
+  ;; each token once, so missing this cleanup could wedge a live process's lease.
+  (with-guard root name nil true
     #(let [existing (read-lock root name)]
-       (when (and (turn-lock? existing) (= token (:token existing)))
-         (delete-lock! root name)))))
+       (when (and token (turn-lock? existing) (= token (:token existing)))
+         (let [resume-key  (:resume-key existing)
+               suspension  (when resume-key (recovery/suspension root existing))]
+           (if (and resume-key (or suspension (:recovering? existing) (stale-turn-lock? existing)))
+             ;; Rollbacks and orphan release need no queue read here. Leave
+             ;; the claim to be checked against durable state at next use.
+             (replace-claim! root name (merge {:kind :reserved :session (:session existing) :resume-key resume-key}
+                                             suspension))
+             (delete-lock! root name)))))))
